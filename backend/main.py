@@ -3,6 +3,8 @@ from fastapi import HTTPException
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
+from fastapi import Query
+from sqlalchemy import select
 
 from backend.database import engine
 from backend.models import ResearchTask
@@ -82,4 +84,33 @@ def get_task(task_id: str):
         raise HTTPException(
             status_code=503,
             detail="Failed to query research task",
+        ) from None
+
+@app.get(
+    "/tasks",
+    response_model=list[ResearchTaskResponse],
+)
+def list_tasks(
+    limit: int = Query(default=20, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
+):
+    statement = (
+        select(ResearchTask)
+        .order_by(
+            ResearchTask.created_at.desc(),
+            ResearchTask.id.desc(),
+        )
+        .limit(limit)
+        .offset(offset)
+    )
+
+    try:
+        with Session(engine) as session:
+            tasks = session.scalars(statement).all()
+            return tasks
+
+    except SQLAlchemyError:
+        raise HTTPException(
+            status_code=503,
+            detail="Failed to query research tasks",
         ) from None
