@@ -35,3 +35,14 @@ def save_document(content: bytes, extension: str):
         "file_path": file_path.relative_to(BASE_DIR).as_posix(),
         "version": version,
     }
+
+def delete_document_file(file_path: str) -> None:
+    # Resolve the absolute file path
+    target_path = (BASE_DIR / file_path).resolve()
+
+    # Ensure the file is inside the upload directory
+    if target_path.parent != UPLOAD_DIR.resolve():
+        raise ValueError("Invalid document file path")
+
+    # Delete the file if it exists
+    target_path.unlink(missing_ok=True)

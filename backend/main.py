@@ -9,8 +9,8 @@ from datetime import date
 from pathlib import Path
 
 from backend.database import engine
-from backend.models import ResearchTask
-from backend.schemas import ResearchTaskCreate, ResearchTaskResponse
+from backend.models import ResearchTask, Document
+from backend.schemas import ResearchTaskCreate, ResearchTaskResponse, DocumentResponse
 from backend.storage import save_document
 from starlette.concurrency import run_in_threadpool
 
@@ -119,7 +119,35 @@ def list_tasks(
             detail="Failed to query research tasks",
         ) from None
 
-@app.post("/documents/upload")
+def save_document_metadata(
+    saved_file: dict,
+    company: str,
+    title: str,
+    source: str,
+    published_at: date | None,
+    is_synthetic: bool,
+):
+    document = Document(
+        id=saved_file["id"],
+        company=company,
+        title=title,
+        source=source,
+        file_path=saved_file["file_path"],
+        published_at=published_at,
+        version=saved_file["version"],
+        is_synthetic=is_synthetic,
+    )
+
+    with Session(engine) as session:
+        session.add(document)
+        session.commit()
+        session.refresh(document)
+        return document
+
+@app.post("/documents/upload",
+        response_model=DocumentResponse,
+        status_code=201,
+        )
 async def upload_document(
     company: str = Form(...),
     title: str = Form(...),
@@ -173,16 +201,22 @@ async def upload_document(
             status_code=500,
             detail="Failed to save document",
         ) from None
-    
-    return {
-        "id": saved_file["id"],
-        "company": company,
-        "title": title,
-        "source": source,
-        "published_at": published_at,
-        "is_synthetic": is_synthetic,
-        "filename": file.filename,
-        "size": len(content),
-        "file_path": saved_file["file_path"],
-        "version": saved_file["version"],
-    }
+
+    try:
+        document = await run_in_threadpool(
+            save_document_metadata,
+            saved_file,
+            company,
+            title,
+            source,
+            published_at,
+            is_synthetic,
+        )
+
+    except SQLAlchemyError:
+        raise HTTPException(
+            status_code=503,
+            detail="Failed to save document metadata",
+        ) from None
+
+    return document

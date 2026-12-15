@@ -1,7 +1,7 @@
 from datetime import date, datetime
 from uuid import uuid4
 
-from sqlalchemy import Date, DateTime, String, Text, Boolean, func
+from sqlalchemy import Date, DateTime, String, Text, Boolean, func, ForeignKey, UniqueConstraint
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 class Base(DeclarativeBase):
@@ -65,3 +65,28 @@ class Document(Base):
         Boolean,
         default=False,
     )
+
+class DocumentChunk(Base):
+    __tablename__ = "document_chunks"
+
+    __table_args__ = (
+        UniqueConstraint("document_id", "chunk_index"),
+    )
+
+    id: Mapped[str] = mapped_column(
+        String(36),
+        primary_key=True,
+        default=lambda: str(uuid4()),
+    )
+
+    document_id: Mapped[str] = mapped_column(
+        ForeignKey("documents.id", ondelete="CASCADE"),
+    )
+
+    chunk_index: Mapped[int] = mapped_column()
+
+    start: Mapped[int] = mapped_column()
+
+    end: Mapped[int] = mapped_column()
+
+    text: Mapped[str] = mapped_column(Text)

@@ -24,3 +24,16 @@ class ResearchTaskResponse(BaseModel):
     cutoff_date: date
     status: str
     created_at: datetime
+
+# The data returned by the API for a document
+class DocumentResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: str
+    company: str
+    title: str
+    source: str
+    published_at: date | None
+    imported_at: datetime
+    version: str
+    is_synthetic: bool
