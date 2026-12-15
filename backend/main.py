@@ -3,10 +3,16 @@ from fastapi import HTTPException
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
+from fastapi import Query, File, Form, UploadFile
+from sqlalchemy import select
+from datetime import date
+from pathlib import Path
 
 from backend.database import engine
 from backend.models import ResearchTask
 from backend.schemas import ResearchTaskCreate, ResearchTaskResponse
+from backend.storage import save_document
+from starlette.concurrency import run_in_threadpool
 
 app = FastAPI(title="ResearchDesk")
 
@@ -83,3 +89,100 @@ def get_task(task_id: str):
             status_code=503,
             detail="Failed to query research task",
         ) from None
+
+@app.get(
+    "/tasks",
+    response_model=list[ResearchTaskResponse],
+)
+def list_tasks(
+    limit: int = Query(default=20, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
+):
+    statement = (
+        select(ResearchTask)
+        .order_by(
+            ResearchTask.created_at.desc(),
+            ResearchTask.id.desc(),
+        )
+        .limit(limit)
+        .offset(offset)
+    )
+
+    try:
+        with Session(engine) as session:
+            tasks = session.scalars(statement).all()
+            return tasks
+
+    except SQLAlchemyError:
+        raise HTTPException(
+            status_code=503,
+            detail="Failed to query research tasks",
+        ) from None
+
+@app.post("/documents/upload")
+async def upload_document(
+    company: str = Form(...),
+    title: str = Form(...),
+    source: str = Form(...),
+    published_at: date | None = Form(None),
+    is_synthetic: bool = Form(...),
+    file: UploadFile = File(...),
+):
+    # Check file extension
+    extension = Path(file.filename or "").suffix.lower()
+
+    if extension not in {".md", ".txt"}:
+        raise HTTPException(
+            status_code=400,
+            detail="Only Markdown and TXT files are supported",
+        )
+
+    # Check file size
+    max_size = 1024 * 1024
+    content = await file.read(max_size + 1)
+
+    if len(content) > max_size:
+        raise HTTPException(
+            status_code=413,
+            detail="File size exceeds 1 MB",
+        )
+
+    if not content:
+        raise HTTPException(
+            status_code=400,
+            detail="File is empty",
+        )
+
+    # Validate text encoding
+    try:
+        content.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        raise HTTPException(
+            status_code=400,
+            detail="File must use UTF-8 encoding",
+        ) from None
+
+    try:
+        saved_file = await run_in_threadpool(
+            save_document,
+            content,
+            extension,
+        )
+    except OSError:
+        raise HTTPException(
+            status_code=500,
+            detail="Failed to save document",
+        ) from None
+    
+    return {
+        "id": saved_file["id"],
+        "company": company,
+        "title": title,
+        "source": source,
+        "published_at": published_at,
+        "is_synthetic": is_synthetic,
+        "filename": file.filename,
+        "size": len(content),
+        "file_path": saved_file["file_path"],
+        "version": saved_file["version"],
+    }
