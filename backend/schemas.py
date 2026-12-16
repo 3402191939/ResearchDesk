@@ -52,3 +52,19 @@ class EvidenceSearchRequest(BaseModel):
     cutoff_date: date
 
     top_k: int = Field(default=5, ge=1, le=20)
+
+# Response model for a single piece of evidence
+class EvidenceResponse(BaseModel):
+    chunk_id: str
+    document_id: str
+    company: str
+    title: str
+    source: str
+    published_at: date | None
+    version: str
+    is_synthetic: bool
+    chunk_index: int
+    start: int
+    end: int
+    text: str
+    score: int

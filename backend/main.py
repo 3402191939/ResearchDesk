@@ -12,8 +12,15 @@ from pathlib import Path
 from backend.database import engine
 from backend.models import ResearchTask, Document, DocumentChunk
 from backend.chunking import split_text
-from backend.schemas import ResearchTaskCreate, ResearchTaskResponse, DocumentResponse
+from backend.schemas import (
+    ResearchTaskCreate,
+    ResearchTaskResponse,
+    DocumentResponse,
+    EvidenceSearchRequest,
+    EvidenceResponse,
+)
 from backend.storage import save_document, delete_document_file
+from backend.retrieval import retrieve_evidence
 from starlette.concurrency import run_in_threadpool
 
 app = FastAPI(title="ResearchDesk")
@@ -257,3 +264,26 @@ async def upload_document(
         ) from None
 
     return document
+
+@app.post(
+    "/evidence/search",
+    response_model=list[EvidenceResponse],
+)
+def search_evidence(data: EvidenceSearchRequest):
+    try:
+        with Session(engine) as session:
+            results = retrieve_evidence(
+                session=session,
+                company=data.company,
+                query=data.query,
+                cutoff_date=data.cutoff_date,
+                top_k=data.top_k,
+            )
+
+            return results
+
+    except SQLAlchemyError:
+        raise HTTPException(
+            status_code=503,
+            detail="Failed to retrieve evidence",
+        ) from None
