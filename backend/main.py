@@ -1,3 +1,4 @@
+import logging
 from fastapi import FastAPI
 from fastapi import HTTPException
 from sqlalchemy import text
@@ -9,9 +10,17 @@ from datetime import date
 from pathlib import Path
 
 from backend.database import engine
-from backend.models import ResearchTask
-from backend.schemas import ResearchTaskCreate, ResearchTaskResponse
-from backend.storage import save_document
+from backend.models import ResearchTask, Document, DocumentChunk
+from backend.chunking import split_text
+from backend.schemas import (
+    ResearchTaskCreate,
+    ResearchTaskResponse,
+    DocumentResponse,
+    EvidenceSearchRequest,
+    EvidenceResponse,
+)
+from backend.storage import save_document, delete_document_file
+from backend.retrieval import retrieve_evidence
 from starlette.concurrency import run_in_threadpool
 
 app = FastAPI(title="ResearchDesk")
@@ -119,7 +128,69 @@ def list_tasks(
             detail="Failed to query research tasks",
         ) from None
 
-@app.post("/documents/upload")
+def save_document_metadata(
+    saved_file: dict,
+    document_text: str,
+    company: str,
+    title: str,
+    source: str,
+    published_at: date | None,
+    is_synthetic: bool,
+):
+    document = Document(
+        id=saved_file["id"],
+        company=company,
+        title=title,
+        source=source,
+        file_path=saved_file["file_path"],
+        published_at=published_at,
+        version=saved_file["version"],
+        is_synthetic=is_synthetic,
+    )
+
+    # Split the document into chunks
+    chunks = split_text(document_text)
+
+    # Create document chunk objects
+    document_chunks = []
+
+    for index, chunk in enumerate(chunks):
+        document_chunk = DocumentChunk(
+            document_id=document.id,
+            chunk_index=index,
+            start=chunk["start"],
+            end=chunk["end"],
+            text=chunk["text"],
+        )
+        document_chunks.append(document_chunk)
+
+    with Session(engine) as session:
+        try:
+            # Insert document metadata
+            session.add(document)
+            session.flush()
+
+            # Insert document chunks
+            session.add_all(document_chunks)
+            session.flush()
+
+        except SQLAlchemyError:
+            session.rollback()
+            # Clean up the original file
+            try:
+                delete_document_file(saved_file["file_path"])
+            except (OSError, ValueError):
+                logging.exception("Failed to delete document file")
+            raise
+
+        session.commit()
+        session.refresh(document)
+        return document
+
+@app.post("/documents/upload",
+        response_model=DocumentResponse,
+        status_code=201,
+        )
 async def upload_document(
     company: str = Form(...),
     title: str = Form(...),
@@ -155,7 +226,7 @@ async def upload_document(
 
     # Validate text encoding
     try:
-        content.decode("utf-8-sig")
+        document_text = content.decode("utf-8-sig")
     except UnicodeDecodeError:
         raise HTTPException(
             status_code=400,
@@ -173,16 +244,46 @@ async def upload_document(
             status_code=500,
             detail="Failed to save document",
         ) from None
-    
-    return {
-        "id": saved_file["id"],
-        "company": company,
-        "title": title,
-        "source": source,
-        "published_at": published_at,
-        "is_synthetic": is_synthetic,
-        "filename": file.filename,
-        "size": len(content),
-        "file_path": saved_file["file_path"],
-        "version": saved_file["version"],
-    }
+
+    try:
+        document = await run_in_threadpool(
+            save_document_metadata,
+            saved_file,
+            document_text,
+            company,
+            title,
+            source,
+            published_at,
+            is_synthetic,
+    )
+
+    except SQLAlchemyError:
+        raise HTTPException(
+            status_code=503,
+            detail="Failed to save document metadata",
+        ) from None
+
+    return document
+
+@app.post(
+    "/evidence/search",
+    response_model=list[EvidenceResponse],
+)
+def search_evidence(data: EvidenceSearchRequest):
+    try:
+        with Session(engine) as session:
+            results = retrieve_evidence(
+                session=session,
+                company=data.company,
+                query=data.query,
+                cutoff_date=data.cutoff_date,
+                top_k=data.top_k,
+            )
+
+            return results
+
+    except SQLAlchemyError:
+        raise HTTPException(
+            status_code=503,
+            detail="Failed to retrieve evidence",
+        ) from None
