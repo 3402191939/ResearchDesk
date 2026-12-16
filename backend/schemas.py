@@ -37,3 +37,18 @@ class DocumentResponse(BaseModel):
     imported_at: datetime
     version: str
     is_synthetic: bool
+
+# Request model for evidence retrieval
+class EvidenceSearchRequest(BaseModel):
+    model_config = ConfigDict(
+        str_strip_whitespace=True,
+        extra="forbid",
+    )
+
+    company: str = Field(min_length=1, max_length=100)
+
+    query: str = Field(min_length=1, max_length=2000)
+
+    cutoff_date: date
+
+    top_k: int = Field(default=5, ge=1, le=20)

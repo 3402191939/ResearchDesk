@@ -1,3 +1,4 @@
+import logging
 from fastapi import FastAPI
 from fastapi import HTTPException
 from sqlalchemy import text
@@ -9,9 +10,10 @@ from datetime import date
 from pathlib import Path
 
 from backend.database import engine
-from backend.models import ResearchTask, Document
+from backend.models import ResearchTask, Document, DocumentChunk
+from backend.chunking import split_text
 from backend.schemas import ResearchTaskCreate, ResearchTaskResponse, DocumentResponse
-from backend.storage import save_document
+from backend.storage import save_document, delete_document_file
 from starlette.concurrency import run_in_threadpool
 
 app = FastAPI(title="ResearchDesk")
@@ -121,6 +123,7 @@ def list_tasks(
 
 def save_document_metadata(
     saved_file: dict,
+    document_text: str,
     company: str,
     title: str,
     source: str,
@@ -138,8 +141,41 @@ def save_document_metadata(
         is_synthetic=is_synthetic,
     )
 
+    # Split the document into chunks
+    chunks = split_text(document_text)
+
+    # Create document chunk objects
+    document_chunks = []
+
+    for index, chunk in enumerate(chunks):
+        document_chunk = DocumentChunk(
+            document_id=document.id,
+            chunk_index=index,
+            start=chunk["start"],
+            end=chunk["end"],
+            text=chunk["text"],
+        )
+        document_chunks.append(document_chunk)
+
     with Session(engine) as session:
-        session.add(document)
+        try:
+            # Insert document metadata
+            session.add(document)
+            session.flush()
+
+            # Insert document chunks
+            session.add_all(document_chunks)
+            session.flush()
+
+        except SQLAlchemyError:
+            session.rollback()
+            # Clean up the original file
+            try:
+                delete_document_file(saved_file["file_path"])
+            except (OSError, ValueError):
+                logging.exception("Failed to delete document file")
+            raise
+
         session.commit()
         session.refresh(document)
         return document
@@ -183,7 +219,7 @@ async def upload_document(
 
     # Validate text encoding
     try:
-        content.decode("utf-8-sig")
+        document_text = content.decode("utf-8-sig")
     except UnicodeDecodeError:
         raise HTTPException(
             status_code=400,
@@ -206,12 +242,13 @@ async def upload_document(
         document = await run_in_threadpool(
             save_document_metadata,
             saved_file,
+            document_text,
             company,
             title,
             source,
             published_at,
             is_synthetic,
-        )
+    )
 
     except SQLAlchemyError:
         raise HTTPException(
