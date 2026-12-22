@@ -6,7 +6,12 @@ from datetime import date
 from sqlalchemy.orm import Session
 
 from backend.database import engine
-from backend.tools import SEARCH_EVIDENCE_TOOL, execute_tool
+from backend.tools import (
+    SEARCH_EVIDENCE_TOOL,
+    LIST_SKILLS_TOOL,
+    LOAD_SKILL_TOOL,
+    execute_tool,
+)
 
 
 # Locate the environment file
@@ -61,10 +66,12 @@ def chat(question: str) -> str:
 
     return answer
 
-def chat_with_tools(messages: list[dict]):
+def chat_with_tools(messages: list[dict], allow_tools: bool = True) -> dict:
     # Define available tools
     tools = [
         SEARCH_EVIDENCE_TOOL,
+        LIST_SKILLS_TOOL,
+        LOAD_SKILL_TOOL,
     ]
 
     # Send messages and tool definitions to the model
@@ -72,7 +79,7 @@ def chat_with_tools(messages: list[dict]):
         model=model_name,
         messages=messages,
         tools=tools,
-        tool_choice="auto",
+        tool_choice="auto" if allow_tools else "none",
         stream=False,
         extra_body={
             "thinking": {
