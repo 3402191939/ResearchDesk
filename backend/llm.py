@@ -1,13 +1,28 @@
 import os, json
 from pathlib import Path
 from dotenv import load_dotenv
-from openai import OpenAI
+from openai import (
+    OpenAI,
+    APIError,
+    APIConnectionError,
+    APITimeoutError,
+    AuthenticationError,
+    PermissionDeniedError,
+    RateLimitError,
+    BadRequestError,
+    APIStatusError,
+)
 from datetime import date
 from sqlalchemy.orm import Session
 
 from backend.database import engine
-from backend.tools import SEARCH_EVIDENCE_TOOL, execute_tool
-
+from backend.exceptions import LLMError
+from backend.tools import (
+    SEARCH_EVIDENCE_TOOL,
+    LIST_SKILLS_TOOL,
+    LOAD_SKILL_TOOL,
+    execute_tool,
+)
 
 # Locate the environment file
 env_path = Path(__file__).resolve().parent.parent / ".env"
@@ -22,8 +37,9 @@ model_name = os.getenv("LLM_MODEL")
 
 # Validate configuration
 if not api_key or not base_url or not model_name:
-    raise RuntimeError(
-        "Missing LLM configuration in .env file."
+    raise LLMError(
+        error_type="missing_llm_configuration",
+        message="Missing LLM configuration in .env file.",
     )
 
 # Create LLM client
@@ -33,6 +49,82 @@ client = OpenAI(
     timeout=30.0,
     max_retries=2,
 )
+
+def request_completion(**kwargs):
+    try:
+        response = client.chat.completions.create(
+            model=model_name,
+            stream=False,
+            **kwargs,
+        )
+
+    except APITimeoutError as exc:
+        raise LLMError(
+            error_type="model_timeout",
+            message="The model request timed out.",
+            retryable=True,
+        ) from exc
+
+    except APIConnectionError as exc:
+        raise LLMError(
+            error_type="model_connection_error",
+            message="Unable to connect to the model service.",
+            retryable=True,
+        ) from exc
+
+    except AuthenticationError as exc:
+        raise LLMError(
+            error_type="model_authentication_error",
+            message="Model authentication failed.",
+        ) from exc
+
+    except PermissionDeniedError as exc:
+        raise LLMError(
+            error_type="model_permission_denied",
+            message="Model access permission denied.",
+        ) from exc
+
+    except RateLimitError as exc:
+        raise LLMError(
+            error_type="model_rate_limit",
+            message="Model request rate limit exceeded.",
+            retryable=True,
+        ) from exc
+
+    except BadRequestError as exc:
+        raise LLMError(
+            error_type="model_bad_request",
+            message="The model request contains invalid parameters.",
+        ) from exc
+
+    except APIStatusError as exc:
+        retryable = (
+            exc.status_code in {408, 409, 429}
+            or exc.status_code >= 500
+        )
+
+        raise LLMError(
+            error_type="model_http_error",
+            message=(
+                f"Model service returned HTTP {exc.status_code}."
+            ),
+            retryable=retryable,
+        ) from exc
+
+    except APIError as exc:
+        raise LLMError(
+            error_type="model_api_error",
+            message="Unexpected model API error.",
+        ) from exc
+
+    # Validate the response structure
+    if not response.choices:
+        raise LLMError(
+            error_type="empty_model_response",
+            message="The model returned no choices.",
+        )
+
+    return response
 
 def chat(question: str) -> str:
     # Build conversation messages
@@ -48,41 +140,55 @@ def chat(question: str) -> str:
     ]
 
     # Send request to the LLM
-    response = client.chat.completions.create(
-        model=model_name,
-        messages=messages,
-        stream=False,
+    response = request_completion(
+    messages=messages,
     )
     # Extract the model's reply
     answer = response.choices[0].message.content
 
-    if not answer:
-        raise RuntimeError("The model returned an empty response.")
-
+    if not (answer or "").strip():
+        raise LLMError(
+            error_type="empty_model_response",
+            message="The model returned an empty response.",
+        )
     return answer
 
-def chat_with_tools(messages: list[dict]):
+def chat_with_tools(
+    messages: list[dict],
+    allow_tools: bool = True,
+):
     # Define available tools
     tools = [
         SEARCH_EVIDENCE_TOOL,
+        LIST_SKILLS_TOOL,
+        LOAD_SKILL_TOOL,
     ]
 
-    # Send messages and tool definitions to the model
-    response = client.chat.completions.create(
-        model=model_name,
+    # Send request through the unified model interface
+    response = request_completion(
         messages=messages,
         tools=tools,
-        tool_choice="auto",
-        stream=False,
+        tool_choice="auto" if allow_tools else "none",
         extra_body={
             "thinking": {
                 "type": "disabled",
             }
         },
     )
-
-    # Return the complete assistant message
-    return response.choices[0].message
+    # Extract the assistant message
+    message = response.choices[0].message
+    # Validate the assistant message
+    if not (message.content or "").strip() and not message.tool_calls:
+        raise LLMError(
+            error_type="empty_model_response",
+            message=(
+                "The model returned neither content "
+                "nor tool calls."
+            ),
+        )
+    # Extract token usage
+    usage = response.usage
+    return message, usage
 
 if __name__ == "__main__":
     # Define research task context
@@ -110,7 +216,7 @@ if __name__ == "__main__":
     ]
 
     # Call the model
-    message = chat_with_tools(messages)
+    message, usage = chat_with_tools(messages)
 
     # Execute tool calls
     if message.tool_calls:
