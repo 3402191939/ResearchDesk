@@ -87,9 +87,11 @@ def chat_with_tools(messages: list[dict], allow_tools: bool = True) -> dict:
             }
         },
     )
-
-    # Return the complete assistant message
-    return response.choices[0].message
+    # Extract the assistant message
+    message = response.choices[0].message
+    # Extract token usage
+    usage = response.usage
+    return message, usage
 
 if __name__ == "__main__":
     # Define research task context
@@ -117,7 +119,7 @@ if __name__ == "__main__":
     ]
 
     # Call the model
-    message = chat_with_tools(messages)
+    message, usage = chat_with_tools(messages)
 
     # Execute tool calls
     if message.tool_calls:
