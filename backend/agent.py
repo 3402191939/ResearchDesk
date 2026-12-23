@@ -1,13 +1,50 @@
 import json
 import time
+import yaml
 from datetime import date
 
 from sqlalchemy.orm import Session
+from pydantic import ValidationError
+from sqlalchemy.exc import SQLAlchemyError
 
 from backend.database import engine
 from backend.llm import chat_with_tools
 from backend.tools import execute_tool
 from backend.citations import validate_citations
+from backend.exceptions import (
+    ResearchDeskError,
+    AgentExecutionError,
+    CitationError,
+    DatabaseError,
+    LLMError,
+)
+
+def append_tool_error(
+    messages: list[dict],
+    tool_call_id: str,
+    error_type: str,
+    error_message: str,
+):
+    # Build a structured tool error response
+    error_result = {
+        "status": "error",
+        "error_type": error_type,
+        "message": error_message,
+    }
+
+    # Append the error response to conversation history
+    messages.append({
+        "role": "tool",
+        "tool_call_id": tool_call_id,
+        "content": json.dumps(
+            error_result,
+            ensure_ascii=False,
+        ),
+    })
+
+    # Print the error for debugging
+    print(f"Tool error: {error_type}")
+    print(f"Error message: {error_message}")
 
 def execute_tool_calls(
     message,
@@ -28,10 +65,36 @@ def execute_tool_calls(
         for tool_call in message.tool_calls:
             tool_name = tool_call.function.name
 
-            arguments = json.loads(
-                tool_call.function.arguments
-            )
             print(f"Tool name: {tool_name}")
+            # Parse tool arguments
+            try:
+                arguments = json.loads(
+                    tool_call.function.arguments
+                )
+
+            except (json.JSONDecodeError, TypeError):
+                append_tool_error(
+                    messages=messages,
+                    tool_call_id=tool_call.id,
+                    error_type="invalid_json",
+                    error_message=(
+                        "Tool arguments must be valid JSON. "
+                        "Correct the arguments before retrying."
+                    ),
+                )
+                continue
+            # Ensure tool arguments are a JSON object
+            if not isinstance(arguments, dict):
+                append_tool_error(
+                    messages=messages,
+                    tool_call_id=tool_call.id,
+                    error_type="invalid_argument_type",
+                    error_message=(
+                        "Tool arguments must be a JSON object. "
+                        "Provide arguments as key-value pairs."
+                    ),
+                )
+                continue
             print(f"Arguments: {arguments}")
 
             # Generate a unique tool call signature
@@ -61,21 +124,86 @@ def execute_tool_calls(
                     }),
                 })
                 continue
-            # Execute the tool
+            # Record tool execution start time
             tool_start = time.perf_counter()
-            results = execute_tool(
-                tool_name=tool_name,
-                arguments=arguments,
-                session=session,
-                company=company,
-                cutoff_date=cutoff_date,
-            )
-            tool_elapsed = time.perf_counter() - tool_start
-            tool_timings.append({
-                "tool_name": tool_name,
-                "elapsed_seconds": tool_elapsed,
-            })
-            print(f"Tool execution time: {tool_elapsed * 1000:.2f}ms")
+            tool_success = False
+
+            try:
+                # Execute the requested tool
+                results = execute_tool(
+                    tool_name=tool_name,
+                    arguments=arguments,
+                    session=session,
+                    company=company,
+                    cutoff_date=cutoff_date,
+                )
+
+                tool_success = True
+
+            except ValidationError:
+                append_tool_error(
+                    messages=messages,
+                    tool_call_id=tool_call.id,
+                    error_type="validation_error",
+                    error_message=(
+                        "Tool arguments failed validation. "
+                        "Check the required fields, data types "
+                        "and allowed parameter ranges."
+                    ),
+                )
+                continue
+
+            except (OSError, yaml.YAMLError):
+                if tool_name not in {"list_skills", "load_skill"}:
+                    raise
+
+                append_tool_error(
+                    messages=messages,
+                    tool_call_id=tool_call.id,
+                    error_type="skill_unavailable",
+                    error_message=(
+                        "The skill could not be accessed or parsed. "
+                        "Use another available skill if appropriate."
+                    ),
+                )
+                continue
+
+            except ValueError:
+                if tool_name == "search_evidence":
+                    raise
+
+                append_tool_error(
+                    messages=messages,
+                    tool_call_id=tool_call.id,
+                    error_type="invalid_tool_request",
+                    error_message=(
+                        "The requested tool or skill is invalid. "
+                        "Check the available tools and skill names."
+                    ),
+                )
+                continue
+
+            except SQLAlchemyError as exc:
+                session.rollback()
+
+                raise DatabaseError(
+                    error_type="database_operation_failed",
+                    message="Database operation failed during tool execution.",
+                    retryable=False,
+                ) from exc
+
+            finally:
+                # Record execution time even when the tool fails
+                tool_elapsed = time.perf_counter() - tool_start
+
+                tool_timings.append({
+                    "tool_name": tool_name,
+                    "elapsed_seconds": tool_elapsed,
+                    "success": tool_success,
+                })
+
+                print(f"Tool execution time: {tool_elapsed * 1000:.2f}ms")
+                print(f"Tool success: {tool_success}")
 
             # Record successfully executed tool calls
             seen_tool_calls.add(signature)
@@ -193,11 +321,17 @@ def run_agent(
     missing_usage_rounds = 0
     total_model_time = 0.0
     tool_timings: list[dict] = []
+    # Track citation correction attempts
+    citation_retries = 0
+    max_citation_retries = 1
+
+    # Track actual model calls
+    model_calls = 0
     # Start the agent loop
     tool_rounds = 0
     while True:
         print(f"\n{'=' * 50}")
-        print(f"Model round: {tool_rounds + 1}")
+        print(f"Model round: {model_calls + 1}")
         print(f"Message count: {len(messages)}")
         print("=" * 50)
 
@@ -209,10 +343,13 @@ def run_agent(
         elif no_new_evidence_rounds >= max_no_new_evidence_rounds:
             stop_reason = "No new evidence found in consecutive rounds."
         # Determine whether tools are allowed
-        allow_tools = stop_reason is None
+        allow_tools = (
+            stop_reason is None
+            and citation_retries == 0
+        )
 
         # Force the model to generate the final report
-        if stop_reason:
+        if stop_reason and citation_retries == 0:
             print(f"Stopping tool execution: {stop_reason}")
 
             messages.append({
@@ -233,7 +370,7 @@ def run_agent(
             messages=messages,
             allow_tools=allow_tools,
         )
-
+        model_calls += 1
         model_elapsed = time.perf_counter() - model_start
         total_model_time += model_elapsed
         print(f"Model execution time: {model_elapsed:.3f}s")
@@ -256,14 +393,15 @@ def run_agent(
         # Check whether the model requests tools
         if message.tool_calls:
             if not allow_tools:
-                raise RuntimeError(
-                    "The model requested tools after tool execution was disabled."
+                raise AgentExecutionError(
+                    error_type="tool_execution_disabled",
+                    message=(
+                        "The model requested tools after "
+                        "tool execution was disabled."
+                    ),
                 )
-            # Check whether this round contains evidence searches
-            has_search = any(
-                tool_call.function.name == "search_evidence"
-                for tool_call in message.tool_calls
-            )
+            # Record tool execution count before this round
+            previous_tool_count = len(tool_timings)
             # Record evidence count before tool execution
             previous_evidence_count = len(seen_chunk_ids)
             # Execute tools and update conversation history
@@ -276,7 +414,15 @@ def run_agent(
                 seen_tool_calls=seen_tool_calls,
                 tool_timings=tool_timings,
             )
+            # Get tool executions from the current round
+            current_tool_timings = tool_timings[previous_tool_count:]
 
+            # Check whether any evidence search succeeded
+            has_search = any(
+                item["tool_name"] == "search_evidence"
+                and item["success"]
+                for item in current_tool_timings
+            )
             # Calculate new evidence collected in this round
             new_evidence_count = (
                 len(seen_chunk_ids) - previous_evidence_count
@@ -300,15 +446,81 @@ def run_agent(
 
         # Return the final answer
         if message.content:
+            # Validate citations in the generated report
+            validation = validate_citations(
+                report=message.content,
+                seen_chunk_ids=seen_chunk_ids,
+            )
+
+            print("\n" + "=" * 50)
+            print("Citation Validation")
+            print("=" * 50)
+
+            print(json.dumps(
+                validation,
+                ensure_ascii=False,
+                indent=4,
+            ))
+
+            # Handle invalid citations
+            if not validation["is_valid"]:
+
+                # Prevent unlimited correction attempts
+                if citation_retries >= max_citation_retries:
+                    raise CitationError(
+                        error_type="citation_validation_failed",
+                        message="Citation validation failed after correction.",
+                    )
+                citation_retries += 1
+                print("Citation validation failed.")
+                print("Requesting citation correction...")
+                # Preserve the original report
+                messages.append({
+                    "role": "assistant",
+                    "content": message.content,
+                })
+
+                # Provide validation feedback
+                messages.append({
+                    "role": "user",
+                    "content": (
+                        "The previous report failed citation validation.\n"
+                        "Validation results:\n"
+                        f"{json.dumps(validation, ensure_ascii=False)}\n\n"
+                        "Allowed chunk IDs:\n"
+                        f"{json.dumps(sorted(seen_chunk_ids))}\n\n"
+                        "Rewrite the complete research report.\n"
+                        "Use only previously retrieved evidence.\n"
+                        "Use the exact format [chunk:FULL_CHUNK_ID].\n"
+                        "Never abbreviate or invent chunk IDs.\n"
+                        "Cite only evidence supporting each claim.\n"
+                        "Remove unsupported claims.\n"
+                        "Do not blindly replace invalid IDs.\n"
+                        "If no evidence exists, state that limitation.\n"
+                        "Answer in Chinese."
+                    ),
+                })
+
+                # Request a corrected report
+                continue
+
+            print("Citation validation passed.")
             total_task_time = time.perf_counter() - task_start
             total_tool_time = sum(item["elapsed_seconds"] for item in tool_timings)
             print("\n" + "=" * 50)
             print("Agent Execution Summary")
             print("=" * 50)
 
-            print(f"Model calls: {tool_rounds + 1}")
+            print(f"Model calls: {model_calls}")
+            print(f"Citation retries: {citation_retries}")
             print(f"Tool rounds: {tool_rounds}")
             print(f"Tool executions: {len(tool_timings)}")
+            successful_tools = sum(
+                1 for item in tool_timings if item["success"]
+            )
+            failed_tools = len(tool_timings) - successful_tools
+            print(f"Successful tools: {successful_tools}")
+            print(f"Failed tools: {failed_tools}")
             print(f"Unique evidence: {len(seen_chunk_ids)}")
 
             print(f"Total prompt tokens: {total_prompt_tokens}")
@@ -330,7 +542,49 @@ def run_agent(
                 print(f"Tool time ratio: {total_tool_time / total_task_time:.2%}")
             print("=" * 50)
             return message.content
-        raise RuntimeError("The model returned an empty response.")
+        raise LLMError(
+            error_type="empty_model_response",
+            message="The model returned an empty response.",
+        )
+
+def execute_research_task(
+    company: str,
+    question: str,
+    cutoff_date: date,
+    max_tool_rounds: int = 8,
+) -> dict:
+    # Record task start time
+    task_start = time.perf_counter()
+
+    try:
+        # Execute the research agent
+        report = run_agent(
+            company=company,
+            question=question,
+            cutoff_date=cutoff_date,
+            max_tool_rounds=max_tool_rounds,
+        )
+
+        # Return a successful task result
+        return {
+            "status": "completed",
+            "report": report,
+            "error": None,
+            "elapsed_seconds": (
+                time.perf_counter() - task_start
+            ),
+        }
+
+    except ResearchDeskError as exc:
+        # Return a structured failure result
+        return {
+            "status": "failed",
+            "report": None,
+            "error": exc.to_dict(),
+            "elapsed_seconds": (
+                time.perf_counter() - task_start
+            ),
+        }
 
 if __name__ == "__main__":
     # Define the research task
@@ -342,19 +596,31 @@ if __name__ == "__main__":
         "Identify the causes, potential consequences "
         "and supporting evidence."
     )
-
     cutoff_date = date(2024, 12, 31)
-
-    # Run the agent
-    answer = run_agent(
+    # Execute the research task
+    result = execute_research_task(
         company=company,
         question=question,
         cutoff_date=cutoff_date,
         max_tool_rounds=8,
     )
-
-    # Print the final research answer
+    # Print task execution status
     print("\n" + "=" * 50)
-    print("Final Research Answer")
+    print("Research Task Result")
     print("=" * 50)
-    print(answer)
+    print(f"Status: {result['status']}")
+    print(f"Elapsed time: {result['elapsed_seconds']:.3f}s")
+    # Print the report or error information
+    if result["status"] == "completed":
+        print("\nFinal Research Answer")
+        print(result["report"])
+    else:
+        print("\nTask Failed")
+
+        print(
+            json.dumps(
+                result["error"],
+                ensure_ascii=False,
+                indent=4,
+            )
+        )
