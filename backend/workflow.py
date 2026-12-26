@@ -3,13 +3,22 @@ from datetime import date
 from typing import TypedDict, Literal, NotRequired
 from sqlalchemy.orm import Session
 from sqlalchemy.exc import SQLAlchemyError
-
 from langgraph.graph import StateGraph, START, END
+from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.checkpoint.base import BaseCheckpointSaver
+from langgraph.types import interrupt
+from contextlib import contextmanager
+
 from backend.agent import execute_research_task
 from backend.database import engine
 from backend.retrieval import load_review_evidence
 from backend.review import build_review_messages, run_review
 from backend.exceptions import ResearchDeskError, DatabaseError
+from backend.checkpointer import get_postgres_checkpointer
+from backend.report import (
+    build_report_context,
+    generate_validated_report,
+)
 
 # Maximum number of research rounds
 MAX_RESEARCH_ROUNDS = 2
@@ -84,6 +93,11 @@ class ResearchState(TypedDict):
 
     # Final report
     report: NotRequired[str]
+
+    # Report generation metrics
+    report_tokens: NotRequired[int | None]
+    report_seconds: NotRequired[float]
+    report_citation_retries: NotRequired[int]
 
     # Error information
     error: NotRequired[TaskError]
@@ -239,21 +253,76 @@ def review_node(state: ResearchState) -> dict:
 def report_node(state: ResearchState) -> dict:
     print("\nRunning report node...")
 
-    # Use the latest analysis
-    report = state["analysis"]
+    # Retrieve completed research rounds
+    history = state.get("round_history")
 
-    # Preserve unresolved research issues
-    if state["needs_more_research"]:
-        report += "\n\n## The following evidence issues remain unresolved\n"
-
-        report += "\n".join(
-            f"- {issue}"
-            for issue in state["review_issues"]
+    # Ensure research history is available
+    if not history:
+        error = ResearchDeskError(
+            "missing_history",
+            "No research rounds available.",
         )
 
+        return {
+            "stage": "failed",
+            "error": error.to_dict(),
+        }
+
+    try:
+        # Load original evidence and build report context
+        with Session(engine) as session:
+            context = build_report_context(
+                session=session,
+                company=state["company"],
+                question=state["question"],
+                cutoff_date=state["cutoff_date"],
+                round_history=history,
+            )
+
+        # Print report context statistics
+        print(f"Research rounds: {len(history)}")
+        print(f"Report evidence: {len(context['evidence'])}")
+
+        # Generate and validate the final report
+        result = generate_validated_report(context)
+
+    except ResearchDeskError as exc:
+        print(f"Report generation failed: {exc.error_type}")
+
+        return {
+            "stage": "failed",
+            "error": exc.to_dict(),
+        }
+
+    except SQLAlchemyError:
+        error = DatabaseError(
+            "report_database_error",
+            "Unable to load report evidence.",
+        )
+
+        return {
+            "stage": "failed",
+            "error": error.to_dict(),
+        }
+
+    # Print report generation statistics
+    print(f"Report tokens: {result['report_tokens']}")
+    print(f"Report seconds: {result['report_seconds']:.2f}")
+    print(f"Citation retries: {result['citation_retries']}")
+    print(f"Cited evidence: {len(result['cited_ids'])}")
+
+    # Update workflow state
     return {
-        "report": report,
         "stage": "drafted",
+        "evidence_ids": [
+            str(item["chunk_id"])
+            for item in context["evidence"]
+        ],
+        "cited_ids": result["cited_ids"],
+        "report": result["report"],
+        "report_tokens": result["report_tokens"],
+        "report_seconds": result["report_seconds"],
+        "report_citation_retries": result["citation_retries"],
     }
 
 def route_after_analysis(
@@ -291,43 +360,156 @@ def route_after_review(
     # Continue to report generation
     return "report"
 
-# Create the workflow
-workflow = StateGraph(ResearchState)
+def human_review_node(state: ResearchState) -> dict:
+    # Pause execution and request human review
+    decision = interrupt({
+        "task_id": state["task_id"],
+        "report": state["report"],
+        "issues": state["review_issues"],
+        "actions": ["approve", "reject"],
+    })
 
-# Register workflow nodes
-workflow.add_node("analyze", analyze_node)
-workflow.add_node("review", review_node)
-workflow.add_node("report", report_node)
+    # Validate the human decision
+    if decision not in ("approve", "reject"):
+        raise ValueError(
+            "Invalid review decision."
+        )
 
-# Define workflow entry point
-workflow.add_edge(START, "analyze")
+    # Update the workflow stage
+    return {
+        "stage": (
+            "completed"
+            if decision == "approve"
+            else "rejected"
+        )
+    }
 
-# Route after research analysis
-workflow.add_conditional_edges(
-    "analyze",
-    route_after_analysis,
-    {
-        "review": "review",
-        "stop": END,
-    },
+def build_graph(
+    checkpointer: BaseCheckpointSaver | None = None,
+    *,
+    pause_before_report: bool = False,
+    human_review: bool = False,
+):
+    # Ensure interrupted workflows can be resumed
+    if (
+        pause_before_report or human_review
+    ) and checkpointer is None:
+        raise ValueError(
+            "Pausing requires a checkpointer."
+        )
+
+    # Create an independent workflow
+    workflow = StateGraph(ResearchState)
+
+    # Register research nodes
+    workflow.add_node("analyze", analyze_node)
+    workflow.add_node("review", review_node)
+    workflow.add_node("report", report_node)
+
+    # Define the workflow entry point
+    workflow.add_edge(START, "analyze")
+
+    # Route after research analysis
+    workflow.add_conditional_edges(
+        "analyze",
+        route_after_analysis,
+        {
+            "review": "review",
+            "stop": END,
+        },
+    )
+
+    # Route after risk review
+    workflow.add_conditional_edges(
+        "review",
+        route_after_review,
+        {
+            "analyze": "analyze",
+            "report": "report",
+            "stop": END,
+        },
+    )
+
+    # Enable optional human review
+    if human_review:
+        # Persist the pending review stage
+        workflow.add_node(
+            "prepare_review",
+            lambda state: {
+                "stage": "awaiting_review"
+            },
+        )
+
+        # Register the human review node
+        workflow.add_node(
+            "human_review",
+            human_review_node,
+        )
+
+        # Only successful reports require approval
+        workflow.add_conditional_edges(
+            "report",
+            lambda state: (
+                "prepare_review"
+                if state["stage"] == "drafted"
+                else END
+            ),
+            ["prepare_review", END],
+        )
+
+        workflow.add_edge(
+            "prepare_review",
+            "human_review",
+        )
+
+        workflow.add_edge(
+            "human_review",
+            END,
+        )
+
+    else:
+        # Finish immediately after report generation
+        workflow.add_edge("report", END)
+
+    # Compile the workflow
+    return workflow.compile(
+        checkpointer=checkpointer,
+        interrupt_before=(
+            ["report"]
+            if pause_before_report
+            else None
+        ),
+    )
+
+# Create the standard workflow
+graph = build_graph()
+
+# Create the in-memory workflow
+checkpointer = InMemorySaver()
+
+checkpoint_graph = build_graph(
+    checkpointer,
+    pause_before_report=True,
 )
 
-# Route after risk review
-workflow.add_conditional_edges(
-    "review",
-    route_after_review,
-    {
-        "analyze": "analyze",
-        "report": "report",
-        "stop": END,
-    },
-)
 
-# Define workflow exit point
-workflow.add_edge("report", END)
+@contextmanager
+def open_postgres_graph():
+    # Manage the PostgreSQL checkpoint connection
+    with get_postgres_checkpointer() as saver:
+        yield build_graph(
+            saver,
+            pause_before_report=True,
+        )
 
-# Compile the workflow
-graph = workflow.compile()
+@contextmanager
+def open_review_graph():
+    # Open a persistent human review workflow
+    with get_postgres_checkpointer() as saver:
+        yield build_graph(
+            saver,
+            human_review=True,
+        )
 
 if __name__ == "__main__":
     # Initialize research workflow state
@@ -346,8 +528,44 @@ if __name__ == "__main__":
         "evidence_ids": [],
     }
 
-    # Execute the workflow
-    result = graph.invoke(initial_state)
+    # Configure the workflow thread
+    config = {
+        "configurable": {
+            "thread_id": initial_state["task_id"],
+        }
+    }
+
+    # Execute the workflow until interruption
+    checkpoint_graph.invoke(
+        initial_state,
+        config=config,
+    )
+
+    # Retrieve the latest checkpoint
+    snapshot = checkpoint_graph.get_state(config)
+
+    # Print checkpoint information
+    print("\n" + "=" * 50)
+    print("Workflow Checkpoint")
+    print("=" * 50)
+
+    print("Current stage:", snapshot.values["stage"])
+    print("Next nodes:", snapshot.next)
+    print(
+        "Research rounds:",
+        snapshot.values["research_round"],
+    )
+
+    # Resume the workflow if interrupted
+    if snapshot.next:
+        print("\nResuming workflow...")
+
+        result = checkpoint_graph.invoke(
+            None,
+            config=config,
+        )
+    else:
+        result = snapshot.values
 
     # Print workflow execution summary
     print("\n" + "=" * 50)

@@ -1,9 +1,12 @@
 from datetime import date
 from unittest.mock import patch
-
+from uuid import uuid4
 import pytest
+from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.types import Command
 
-from backend.workflow import graph
+from backend.workflow import build_graph
+from backend.workflow import graph, checkpoint_graph
 from backend.review import ReviewResult
 from backend.exceptions import LLMError, DatabaseError
 
@@ -67,6 +70,30 @@ def review_evidence():
         }
     ]
 
+@pytest.fixture(autouse=True)
+def report_mocks(review_evidence):
+    # Prepare a valid report citation
+    chunk_id = review_evidence[0]["chunk_id"]
+
+    draft = (
+        f"Cash flow declined. "
+        f"[chunk:{chunk_id}]"
+    )
+
+    # Mock report dependencies
+    with (
+        patch(
+            "backend.report.load_review_evidence",
+            return_value=review_evidence,
+        ),
+
+        patch(
+            "backend.report.generate_report",
+            return_value=(draft, 250, 1.5),
+        ) as generate,
+    ):
+        yield generate
+
 def test_workflow_success(
     initial_state,
     analysis_result,
@@ -106,7 +133,13 @@ def test_workflow_success(
     assert result["needs_more_research"] is False
     assert result["review_issues"] == []
     assert result["review_tokens"] == 500
-    assert result["report"] == analysis_result["report"]
+    
+    # Validate the independently generated report
+    assert "Cash flow declined." in result["report"]
+    assert result["report_tokens"] == 250
+    assert result["report_seconds"] == 1.5
+    assert result["report_citation_retries"] == 0
+    assert result["cited_ids"] == analysis_result["cited_ids"]
 
     # Validate function calls
     mock_analysis.assert_called_once()
@@ -360,3 +393,215 @@ def test_followup_success(
 
     # Preserve the original user question
     assert result["question"] == initial_state["question"]
+
+@pytest.fixture
+def paused_task(initial_state, workflow_mocks):
+    # Configure a successful review
+    _, _, review = workflow_mocks
+
+    review.return_value = (
+        ReviewResult(
+            review_feedback="Supported by evidence.",
+            issues=[],
+            needs_more_research=False,
+            search_queries=[],
+        ),
+        100,
+    )
+
+    # Generate a unique task ID
+    task_id = str(uuid4())
+
+    # Create an independent research state
+    state = {
+        **initial_state,
+        "task_id": task_id,
+    }
+
+    # Configure the checkpoint thread
+    config = {
+        "configurable": {
+            "thread_id": task_id,
+        }
+    }
+
+    # Execute until the report node
+    checkpoint_graph.invoke(
+        state,
+        config=config,
+    )
+
+    return config
+
+def test_checkpoint_resume(
+    paused_task,
+    workflow_mocks,
+    report_mocks,
+):
+    analysis, _, review = workflow_mocks
+
+    # Retrieve the paused workflow state
+    snapshot = checkpoint_graph.get_state(
+        paused_task
+    )
+
+    # Verify the interruption point
+    assert snapshot.values["stage"] == "reviewed"
+    assert snapshot.next == ("report",)
+
+    # Ensure report generation has not started
+    report_mocks.assert_not_called()
+
+    # Resume the workflow
+    result = checkpoint_graph.invoke(
+        None,
+        config=paused_task,
+    )
+
+    # Verify workflow completion
+    assert result["stage"] == "drafted"
+
+    assert (
+        checkpoint_graph.get_state(paused_task).next
+        == ()
+    )
+
+    # Ensure completed nodes are not repeated
+    analysis.assert_called_once()
+    review.assert_called_once()
+    report_mocks.assert_called_once()
+
+    # Retrieve historical checkpoints
+    stages = [
+        item.values.get("stage")
+        for item in checkpoint_graph.get_state_history(
+            paused_task
+        )
+    ]
+
+    # Verify checkpoint history
+    assert stages[:3] == [
+        "drafted",
+        "reviewed",
+        "analyzed",
+    ]
+
+def test_checkpoint_isolation(
+    paused_task,
+    initial_state,
+):
+    # Create another independent task
+    other_id = str(uuid4())
+
+    other_config = {
+        "configurable": {
+            "thread_id": other_id,
+        }
+    }
+
+    other_state = {
+        **initial_state,
+        "task_id": other_id,
+    }
+
+    # Execute the second task
+    checkpoint_graph.invoke(
+        other_state,
+        config=other_config,
+    )
+
+    # Resume only the second task
+    checkpoint_graph.invoke(
+        None,
+        config=other_config,
+    )
+
+    # Retrieve both task states
+    first = checkpoint_graph.get_state(
+        paused_task
+    )
+
+    second = checkpoint_graph.get_state(
+        other_config
+    )
+
+    # Verify that the first task remains paused
+    assert (
+        first.values["task_id"]
+        == paused_task["configurable"]["thread_id"]
+    )
+
+    assert first.next == ("report",)
+    assert "report" not in first.values
+
+    # Verify that the second task has completed
+    assert second.values["task_id"] == other_id
+    assert second.values["stage"] == "drafted"
+
+@pytest.mark.parametrize(
+    "decision, expected",
+    [
+        ("approve", "completed"),
+        ("reject", "rejected"),
+    ],
+)
+def test_human_review(
+    initial_state,
+    workflow_mocks,
+    report_mocks,
+    decision,
+    expected,
+):
+    analysis, _, review = workflow_mocks
+
+    # Simulate a successful risk review
+    review.return_value = (
+        ReviewResult(
+            review_feedback="Supported.",
+            issues=[],
+            needs_more_research=False,
+            search_queries=[],
+        ),
+        100,
+    )
+
+    # Create an independent review workflow
+    app = build_graph(
+        InMemorySaver(),
+        human_review=True,
+    )
+
+    config = {
+        "configurable": {
+            "thread_id": initial_state["task_id"],
+        }
+    }
+
+    # Execute until human review
+    paused = app.invoke(
+        initial_state,
+        config=config,
+    )
+
+    # Verify the interruption
+    assert paused["stage"] == "awaiting_review"
+
+    assert (
+        paused["__interrupt__"][0].value["report"]
+        == paused["report"]
+    )
+
+    # Resume with a human decision
+    result = app.invoke(
+        Command(resume=decision),
+        config=config,
+    )
+
+    # Verify the final workflow state
+    assert result["stage"] == expected
+    assert app.get_state(config).next == ()
+
+    # Ensure previous agents are not repeated
+    analysis.assert_called_once()
+    review.assert_called_once()
+    report_mocks.assert_called_once()

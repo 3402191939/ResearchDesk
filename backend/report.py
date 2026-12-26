@@ -1,8 +1,11 @@
 import json
+import time
 from datetime import date
 from sqlalchemy.orm import Session
 
 from backend.retrieval import load_review_evidence
+from backend.exceptions import LLMError, CitationError
+from backend.citations import validate_citations
 
 REPORT_SYSTEM_PROMPT = """
 You are a professional financial research report writer.
@@ -193,7 +196,172 @@ def build_report_messages(
 
     return messages
 
+def generate_report(
+    messages: list[dict],
+) -> tuple[str, int | None, float]:
+    from backend.llm import request_completion
+
+    # Record the start time
+    start = time.perf_counter()
+
+    # Request the final research report
+    response = request_completion(
+        messages=messages,
+        max_tokens=8192,
+        extra_body={
+            "thinking": {
+                "type": "disabled",
+            }
+        },
+    )
+
+    # Calculate model execution time
+    elapsed = time.perf_counter() - start
+
+    # Extract the model response
+    choice = response.choices[0]
+
+    # Record the model finish reason
+    finish_reason = choice.finish_reason
+    print(f"Report finish reason: {finish_reason}")
+
+    # Record token usage
+    if response.usage is not None:
+        print(
+            f"Report prompt tokens: "
+            f"{response.usage.prompt_tokens}"
+        )
+        print(
+            f"Report completion tokens: "
+            f"{response.usage.completion_tokens}"
+        )
+
+    # Reject incomplete reports
+    if finish_reason != "stop":
+        raise LLMError(
+            error_type="incomplete_report",
+            message=(
+                "Report generation did not finish normally. "
+                f"Finish reason: {finish_reason}"
+            ),
+        )
+
+    # Extract and validate report content
+    report = (choice.message.content or "").strip()
+
+    if not report:
+        raise LLMError(
+            "empty_report",
+            "The generated report was empty.",
+        )
+
+    # Extract token usage
+    tokens = (
+        response.usage.total_tokens
+        if response.usage is not None
+        else None
+    )
+
+    return report, tokens, elapsed
+
+def generate_validated_report(context: dict) -> dict:
+    # Build report messages
+    messages = build_report_messages(context)
+
+    # Collect allowed evidence IDs
+    allowed_ids = {
+        str(item["chunk_id"])
+        for item in context["evidence"]
+    }
+
+    # Track cumulative model usage
+    total_tokens = 0
+    total_seconds = 0.0
+
+    # Allow one initial generation and one correction
+    for attempt in range(2):
+        report, tokens, seconds = generate_report(
+            messages.copy()
+        )
+
+        # Accumulate execution metrics
+        total_seconds += seconds
+
+        total_tokens = (
+            total_tokens + tokens
+            if total_tokens is not None and tokens is not None
+            else None
+        )
+
+        # Retrieve the latest review
+        rounds = context.get("rounds", [])
+
+        review = (
+            rounds[-1]["review"]
+            if rounds
+            else {}
+        )
+
+        # Preserve unresolved review issues
+        if (
+            review.get("needs_more_research")
+            and review.get("issues")
+        ):
+            report += "\n\n## Unresolved review issues\n"
+
+            report += "\n".join(
+                f"- {issue}"
+                for issue in review["issues"]
+            )
+            
+        # Validate report citations
+        check = validate_citations(
+            report,
+            allowed_ids,
+        )
+
+        # Return the validated report
+        if check["is_valid"]:
+            return {
+                "report": report,
+                "cited_ids": sorted(
+                    set(check["valid_citations"])
+                ),
+                "citation_retries": attempt,
+                "report_tokens": total_tokens,
+                "report_seconds": total_seconds,
+            }
+
+        # Request citation correction
+        if attempt == 0:
+            messages.extend([
+                {
+                    "role": "assistant",
+                    "content": report,
+                },
+                {
+                    "role": "user",
+                    "content": (
+                        "Rewrite the full report. "
+                        "Use only [chunk:FULL_CHUNK_ID] "
+                        "citations supported by the original evidence. "
+                        "Remove unsupported claims. "
+                        "If no evidence is available, "
+                        "state the evidence gap without citations.\n"
+                        f"Allowed IDs: {json.dumps(sorted(allowed_ids))}\n"
+                        f"Validation: {json.dumps(check)}"
+                    ),
+                },
+            ])
+
+    # Reject the report after failed correction
+    raise CitationError(
+        "citation_validation_failed",
+        "Report citations failed validation after one correction.",
+    )
+
 if __name__ == "__main__":
+    import sys
     from unittest.mock import Mock, patch
 
     # Simulate research history
@@ -329,3 +497,104 @@ if __name__ == "__main__":
         )
 
     print("\nReport messages validation passed.")
+
+    # Simulate a successful model response
+    mock_response = Mock()
+
+    mock_choice = Mock()
+    mock_choice.finish_reason = "stop"
+    mock_choice.message.content = (
+        "# Financial Research Report\n\n"
+        "Operating cash flow declined."
+    )
+
+    mock_response.choices = [mock_choice]
+    mock_response.usage.total_tokens = 2500
+
+    # Test report generation
+    mock_request = Mock(return_value=mock_response)
+
+    with patch.dict(
+        sys.modules,
+        {
+            "backend.llm": Mock(
+                request_completion=mock_request
+            )
+        },
+    ):
+        report, tokens, elapsed = generate_report(
+            messages=messages,
+        )
+
+    # Validate the generated report
+    assert report == mock_choice.message.content
+    assert tokens == 2500
+    assert elapsed >= 0
+
+    mock_request.assert_called_once()
+
+    # Print the generation summary
+    print("\n" + "=" * 50)
+    print("Report Generation Summary")
+    print("=" * 50)
+    print(f"Report length: {len(report)}")
+    print(f"Total tokens: {tokens}")
+    print(f"Elapsed seconds: {elapsed:.6f}")
+
+    print("\nReport generation validation passed.")
+        # Prepare test evidence
+    chunk_id = "9251e5e4-c035-49ea-838c-a19db493c263"
+
+    sample = {
+        **context,
+        "rounds": [],
+        "evidence": [
+            {
+                "chunk_id": chunk_id,
+                "text": "Cash flow declined.",
+            }
+        ],
+    }
+    # Simulate invalid and valid reports
+    bad = (
+        "Cash flow declined. [chunk:fake-id]",
+        100,
+        0.5,
+    )
+
+    good = (
+        f"Cash flow declined. [chunk:{chunk_id}]",
+        150,
+        1.0,
+    )
+
+    # Test successful citation correction
+    with patch(
+        "__main__.generate_report",
+        side_effect=[bad, good],
+    ) as mock:
+        result = generate_validated_report(sample)
+
+        assert mock.call_count == 2
+        assert result["cited_ids"] == [chunk_id]
+        assert result["citation_retries"] == 1
+        assert result["report_tokens"] == 250
+        assert result["report_seconds"] == 1.5
+
+    # Test failed citation correction
+    with patch(
+        "__main__.generate_report",
+        return_value=bad,
+    ) as mock:
+        try:
+            generate_validated_report(sample)
+
+        except CitationError:
+            assert mock.call_count == 2
+
+        else:
+            raise AssertionError(
+                "Expected a citation error."
+            )
+
+    print("Report citation tests passed.")
