@@ -4,6 +4,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from backend.models import Document, DocumentChunk
+from backend.exceptions import DatabaseError
 
 def extract_keywords(query: str) -> list[str]:
     # Convert text to lowercase
@@ -116,3 +117,61 @@ def retrieve_evidence(
             "score": item["score"],
         })
     return evidence
+
+def load_review_evidence(
+    session: Session,
+    company: str,
+    cutoff_date: date,
+    evidence_ids: list[str],
+) -> list[dict]:
+
+    # Remove duplicate IDs while preserving order
+    ids = list(dict.fromkeys(evidence_ids))
+
+    # Return early when no evidence is available
+    if not ids:
+        return []
+
+    # Build the database query
+    statement = (
+        select(DocumentChunk, Document)
+        .join(
+            Document,
+            DocumentChunk.document_id == Document.id,
+        )
+        .where(
+            DocumentChunk.id.in_(ids),
+            Document.company == company,
+            Document.published_at.is_not(None),
+            Document.published_at <= cutoff_date,
+        )
+    )
+
+    # Store evidence by chunk ID
+    by_id = {}
+
+    # Execute the query
+    for chunk, document in session.execute(statement):
+        by_id[chunk.id] = {
+            "chunk_id": chunk.id,
+            "document_id": document.id,
+            "title": document.title,
+            "source": document.source,
+            "published_at": document.published_at.isoformat(),
+            "version": document.version,
+            "is_synthetic": document.is_synthetic,
+            "text": chunk.text,
+        }
+
+    # Ensure all requested evidence is available
+    if len(by_id) != len(ids):
+        raise DatabaseError(
+            error_type="review_evidence_unavailable",
+            message=(
+                "Some evidence is missing or outside "
+                "the research scope."
+            ),
+        )
+
+    # Restore the original evidence order
+    return [by_id[chunk_id] for chunk_id in ids]

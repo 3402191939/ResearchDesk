@@ -258,7 +258,7 @@ def run_agent(
     question: str,
     cutoff_date: date,
     max_tool_rounds: int = 8,
-) -> str:
+) -> dict:
     task_start = time.perf_counter()
     # Initialize conversation history
     messages = [
@@ -541,7 +541,37 @@ def run_agent(
                 print(f"Model time ratio: {total_model_time / total_task_time:.2%}")
                 print(f"Tool time ratio: {total_tool_time / total_task_time:.2%}")
             print("=" * 50)
-            return message.content
+            # Return structured research results
+            return {
+                "report": message.content,
+
+                # Retrieved evidence
+                "evidence_ids": sorted(seen_chunk_ids),
+
+                # Validated citations
+                "cited_ids": sorted(
+                    set(validation["valid_citations"])
+                ),
+
+                # Execution metrics
+                "metrics": {
+                    "model_calls": model_calls,
+                    "tool_rounds": tool_rounds,
+                    "tool_executions": len(tool_timings),
+                    "successful_tools": successful_tools,
+                    "failed_tools": failed_tools,
+                    "citation_retries": citation_retries,
+
+                    "prompt_tokens": total_prompt_tokens,
+                    "completion_tokens": total_completion_tokens,
+                    "total_tokens": total_tokens,
+                    "missing_usage_rounds": missing_usage_rounds,
+
+                    "model_seconds": total_model_time,
+                    "tool_seconds": total_tool_time,
+                    "task_seconds": total_task_time,
+                },
+            }
         raise LLMError(
             error_type="empty_model_response",
             message="The model returned an empty response.",
@@ -558,17 +588,16 @@ def execute_research_task(
 
     try:
         # Execute the research agent
-        report = run_agent(
+        agent_result = run_agent(
             company=company,
             question=question,
             cutoff_date=cutoff_date,
             max_tool_rounds=max_tool_rounds,
         )
-
         # Return a successful task result
         return {
             "status": "completed",
-            "report": report,
+            **agent_result,
             "error": None,
             "elapsed_seconds": (
                 time.perf_counter() - task_start

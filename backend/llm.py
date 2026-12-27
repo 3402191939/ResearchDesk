@@ -1,6 +1,7 @@
 import os, json
 from pathlib import Path
 from dotenv import load_dotenv
+from functools import lru_cache
 from openai import (
     OpenAI,
     APIError,
@@ -42,17 +43,19 @@ if not api_key or not base_url or not model_name:
         message="Missing LLM configuration in .env file.",
     )
 
-# Create LLM client
-client = OpenAI(
-    api_key=api_key,
-    base_url=base_url,
-    timeout=30.0,
-    max_retries=2,
-)
+@lru_cache(maxsize=1)
+def get_client() -> OpenAI:
+    # Initialize the client on first use
+    return OpenAI(
+        api_key=api_key,
+        base_url=base_url,
+        timeout=30.0,
+        max_retries=2,
+    )
 
 def request_completion(**kwargs):
     try:
-        response = client.chat.completions.create(
+        response = get_client().chat.completions.create(
             model=model_name,
             stream=False,
             **kwargs,
