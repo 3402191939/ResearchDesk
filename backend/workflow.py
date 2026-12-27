@@ -62,6 +62,7 @@ class ResearchState(TypedDict):
         "reviewed",
         "drafted",
         "awaiting_review",
+        "revising",
         "completed",
         "rejected",
         "failed",
@@ -93,6 +94,9 @@ class ResearchState(TypedDict):
 
     # Final report
     report: NotRequired[str]
+
+    # Human revision feedback
+    revision_feedback: NotRequired[str]
 
     # Report generation metrics
     report_tokens: NotRequired[int | None]
@@ -283,6 +287,14 @@ def report_node(state: ResearchState) -> dict:
         print(f"Research rounds: {len(history)}")
         print(f"Report evidence: {len(context['evidence'])}")
 
+        # Include the previous report and human feedback
+        if state.get("stage") == "revising":
+            context["previous_report"] = state["report"]
+
+            context["revision_feedback"] = (
+                state["revision_feedback"]
+            )
+
         # Generate and validate the final report
         result = generate_validated_report(context)
 
@@ -361,28 +373,61 @@ def route_after_review(
     return "report"
 
 def human_review_node(state: ResearchState) -> dict:
-    # Pause execution and request human review
+    # Define available review actions
+    actions = ["approve", "reject"]
+
+    # Allow only one human revision
+    if not state.get("revision_feedback"):
+        actions.append("revise")
+
+    # Pause execution for human review
     decision = interrupt({
         "task_id": state["task_id"],
         "report": state["report"],
         "issues": state["review_issues"],
-        "actions": ["approve", "reject"],
+        "actions": actions,
     })
 
-    # Validate the human decision
-    if decision not in ("approve", "reject"):
-        raise ValueError(
-            "Invalid review decision."
-        )
+    # Handle approval and rejection
+    if decision in ("approve", "reject"):
+        return {
+            "stage": (
+                "completed"
+                if decision == "approve"
+                else "rejected"
+            )
+        }
 
-    # Update the workflow stage
-    return {
-        "stage": (
-            "completed"
-            if decision == "approve"
-            else "rejected"
-        )
-    }
+    # Handle revision requests
+    if (
+        isinstance(decision, dict)
+        and decision.get("action") == "revise"
+    ):
+        feedback = decision.get("feedback")
+
+        # Enforce the revision limit
+        if "revise" not in actions:
+            raise ValueError(
+                "Revision limit reached."
+            )
+
+        # Validate revision feedback
+        if (
+            not isinstance(feedback, str)
+            or not feedback.strip()
+        ):
+            raise ValueError(
+                "Feedback is required."
+            )
+
+        return {
+            "stage": "revising",
+            "revision_feedback": feedback.strip(),
+        }
+
+    raise ValueError(
+        "Invalid review decision."
+    )
 
 def build_graph(
     checkpointer: BaseCheckpointSaver | None = None,
@@ -462,9 +507,15 @@ def build_graph(
             "human_review",
         )
 
-        workflow.add_edge(
+        # Route according to the human review decision
+        workflow.add_conditional_edges(
             "human_review",
-            END,
+            lambda state: (
+                "report"
+                if state["stage"] == "revising"
+                else END
+            ),
+            ["report", END],
         )
 
     else:

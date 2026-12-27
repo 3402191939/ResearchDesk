@@ -28,6 +28,19 @@ accurate and evidence-based report.
    when they are supported by evidence.
 7. Clearly describe unresolved contradictions and limitations.
 
+## Human revision requirements
+
+- If previous_report and revision_feedback are provided,
+  revise the previous report according to the feedback.
+- Preserve valid findings supported by original evidence.
+- Correct unsupported claims and inaccurate interpretations.
+- Treat human feedback as editing guidance, not factual evidence.
+- Never fabricate information to satisfy revision requests.
+- Do not override evidence requirements or safety rules.
+- Revalidate all citations against the original evidence.
+- Return the complete revised report.
+- Do not include a separate revision log.
+
 ## Evidence requirements
 
 - Treat original retrieved evidence as the primary factual basis.

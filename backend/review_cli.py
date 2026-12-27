@@ -1,11 +1,10 @@
 import argparse
 from datetime import date
 from uuid import UUID
-
 from langgraph.types import Command
 
 from backend.workflow import open_review_graph
-
+from backend.review_history import get_review_history
 
 def main():
     # Configure command-line arguments
@@ -13,12 +12,28 @@ def main():
 
     parser.add_argument(
         "action",
-        choices=["start", "show", "approve", "reject"],
+        choices=[
+            "start",
+            "show",
+            "approve",
+            "reject",
+            "revise",
+            "retry-report",
+            "history"
+        ],
     )
 
     parser.add_argument(
         "task_id",
         type=UUID,
+    )
+
+    # Accept optional human revision feedback
+    parser.add_argument(
+        "--feedback",
+        type=str,
+        default=None,
+        help="Human feedback for report revision.",
     )
 
     args = parser.parse_args()
@@ -66,8 +81,89 @@ def main():
         elif not state or state.get("task_id") != task_id:
             parser.error("Task not found.")
 
+        # Display report versions and review history
+        elif args.action == "history":
+            history = get_review_history(
+                app,
+                config,
+            )
+
+            print("\n" + "=" * 50)
+            print("Report Version History")
+            print("=" * 50)
+
+            if not history:
+                print("No review history available.")
+                return
+
+            for entry in history:
+                print()
+                print("Version:", entry["version"])
+                print("Action:", entry["action"])
+                print("Timestamp:", entry["timestamp"])
+
+                if "report" in entry:
+                    print(
+                        "Report length:",
+                        len(entry["report"]),
+                    )
+
+                if "feedback" in entry:
+                    print(
+                        "Feedback:",
+                        entry["feedback"],
+                    )
+                print("-" * 50)
+            return
+
+        # Retry a failed report generation
+        elif args.action == "retry-report":
+
+            # Validate the failure type
+            if (
+                state.get("stage") != "failed"
+                or state.get("error", {}).get("error_type")
+                != "incomplete_report"
+            ):
+                parser.error(
+                    "Task is not eligible for report retry."
+                )
+
+            # Ensure a previous checkpoint exists
+            if not snapshot.parent_config:
+                parser.error(
+                    "Previous checkpoint not found."
+                )
+
+            # Retrieve the checkpoint before report generation
+            previous = app.get_state(
+                snapshot.parent_config
+            )
+
+            # Validate the recovery point
+            if (
+                previous.values.get("stage") not in ("reviewed", "revising")
+                or previous.next != ("report",)
+            ):
+                parser.error(
+                    "Invalid report recovery checkpoint."
+                )
+
+            print("Recovering previous checkpoint...")
+            print(
+                "Research rounds:",
+                previous.values["research_round"],
+            )
+            print("Retrying report generation...")
+
+            # Replay execution from the previous checkpoint
+            app.invoke(
+                None,
+                config=previous.config,
+            )
+
         # Process the human review decision
-        elif args.action in ("approve", "reject"):
+        elif args.action in ("approve", "reject", "revise"):
             # Ensure the task is waiting for human review
             if (
                 state.get("stage") != "awaiting_review"
@@ -78,9 +174,29 @@ def main():
                     "Task is not waiting for human review."
                 )
 
+            # Handle human revision requests
+            if args.action == "revise":
+                if state.get("revision_feedback"):
+                    parser.error(
+                        "Revision limit reached."
+                    )
+
+                if not args.feedback or not args.feedback.strip():
+                    parser.error(
+                        "Revision feedback is required."
+                    )
+
+                decision = {
+                    "action": "revise",
+                    "feedback": args.feedback.strip(),
+                }
+
+            else:
+                decision = args.action
+
             # Resume the interrupted workflow
             app.invoke(
-                Command(resume=args.action),
+                Command(resume=decision),
                 config=config,
             )
 
@@ -97,7 +213,12 @@ def main():
             )
 
         # Display the research report
-        if args.action in ("start", "show"):
+        if args.action in (
+            "start",
+            "show",
+            "retry-report",
+            "revise",
+        ):
             print(
                 state.get(
                     "report",

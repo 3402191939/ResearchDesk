@@ -1,3 +1,4 @@
+import json
 from datetime import date
 from unittest.mock import patch
 from uuid import uuid4
@@ -8,6 +9,7 @@ from langgraph.types import Command
 from backend.workflow import build_graph
 from backend.workflow import graph, checkpoint_graph
 from backend.review import ReviewResult
+from backend.review_history import get_review_history
 from backend.exceptions import LLMError, DatabaseError
 
 @pytest.fixture
@@ -605,3 +607,221 @@ def test_human_review(
     analysis.assert_called_once()
     review.assert_called_once()
     report_mocks.assert_called_once()
+
+@pytest.fixture
+def pending_review(initial_state, workflow_mocks):
+    # Configure a successful risk review
+    _, _, review = workflow_mocks
+
+    review.return_value = (
+        ReviewResult(
+            review_feedback="Supported.",
+            issues=[],
+            needs_more_research=False,
+            search_queries=[],
+        ),
+        100,
+    )
+
+    # Create an independent workflow
+    app = build_graph(
+        InMemorySaver(),
+        human_review=True,
+    )
+
+    config = {
+        "configurable": {
+            "thread_id": initial_state["task_id"],
+        }
+    }
+
+    # Execute until human review
+    draft = app.invoke(
+        initial_state,
+        config=config,
+    )
+
+    assert draft["stage"] == "awaiting_review"
+
+    return app, config, draft
+
+def test_report_revision(
+    pending_review,
+    workflow_mocks,
+    report_mocks,
+):
+    app, config, draft = pending_review
+
+    analysis, _, review = workflow_mocks
+
+    # Prepare a revised report
+    revised = (
+        f"Q2 decline. "
+        f"[chunk:{draft['cited_ids'][0]}]"
+    )
+
+    report_mocks.return_value = (
+        revised,
+        150,
+        0.8,
+    )
+
+    feedback = "Specify the quarter."
+
+    # Submit human revision feedback
+    result = app.invoke(
+        Command(
+            resume={
+                "action": "revise",
+                "feedback": feedback,
+            }
+        ),
+        config=config,
+    )
+
+    # Extract the latest model messages
+    messages = report_mocks.call_args.args[0]
+
+    # Deserialize the report context
+    context = json.loads(
+        messages[1]["content"].split(
+            "Research context:",
+            1,
+        )[1]
+    )
+
+    # Verify revision context
+    assert context["previous_report"] == draft["report"]
+    assert context["revision_feedback"] == feedback
+
+    # Verify the revised report
+    assert result["report"] == revised
+    assert result["stage"] == "awaiting_review"
+
+    # Verify that further revisions are disabled
+    assert (
+        result["__interrupt__"][0].value["actions"]
+        == ["approve", "reject"]
+    )
+
+    # Approve the revised report
+    final = app.invoke(
+        Command(resume="approve"),
+        config=config,
+    )
+
+    assert final["stage"] == "completed"
+
+    # Verify model execution counts
+    assert report_mocks.call_count == 2
+
+    analysis.assert_called_once()
+    review.assert_called_once()
+
+@pytest.mark.parametrize(
+    "feedback",
+    [
+        "   ",
+        "Shorten it.",
+    ],
+)
+def test_revision_guards(
+    pending_review,
+    report_mocks,
+    feedback,
+):
+    app, config, _ = pending_review
+
+    decision = {
+        "action": "revise",
+        "feedback": feedback,
+    }
+
+    # Submit the first valid revision
+    if feedback.strip():
+        app.invoke(
+            Command(resume=decision),
+            config=config,
+        )
+
+        error = "Revision limit reached"
+
+    else:
+        error = "Feedback is required"
+
+    # Record the current model call count
+    calls = report_mocks.call_count
+
+    # Verify invalid revision requests
+    with pytest.raises(
+        ValueError,
+        match=error,
+    ):
+        app.invoke(
+            Command(resume=decision),
+            config=config,
+        )
+
+    # Invalid requests must not trigger model calls
+    assert report_mocks.call_count == calls
+
+def test_review_history(
+    pending_review,
+    report_mocks,
+):
+    app, config, draft = pending_review
+
+    # Prepare the revised report
+    revised = (
+        f"Q2 decline. "
+        f"[chunk:{draft['cited_ids'][0]}]"
+    )
+
+    report_mocks.return_value = (
+        revised,
+        150,
+        0.8,
+    )
+
+    # Submit revision feedback
+    decision = {
+        "action": "revise",
+        "feedback": "Specify Q2.",
+    }
+
+    app.invoke(
+        Command(resume=decision),
+        config=config,
+    )
+
+    # Approve the revised report
+    app.invoke(
+        Command(resume="approve"),
+        config=config,
+    )
+
+    # Retrieve the complete review history
+    history = get_review_history(
+        app,
+        config,
+    )
+
+    # Validate report versions and actions
+    assert [
+        (entry["version"], entry["action"])
+        for entry in history
+    ] == [
+        (1, "draft"),
+        (1, "revise"),
+        (2, "draft"),
+        (2, "approve"),
+    ]
+
+    # Validate historical report content
+    assert history[0]["report"] == draft["report"]
+
+    # Validate human feedback
+    assert history[1]["feedback"] == "Specify Q2."
+
+    # Validate revised report content
+    assert history[2]["report"] == revised
