@@ -1,4 +1,4 @@
-from datetime import date
+from datetime import date, datetime, timezone
 from unittest.mock import Mock, patch
 from uuid import uuid4
 
@@ -6,7 +6,8 @@ import pytest
 from sqlalchemy.orm import Session
 
 from backend.database import engine
-from backend.memory import save_memory
+from backend.memory import save_memory, delete_memory
+from backend.memory_retrieval import search_memories
 from backend.models import (
     Document,
     DocumentChunk,
@@ -221,3 +222,81 @@ def test_memory_rollback(approved_memory):
             Document,
             doc_id,
         ) is None
+
+def test_delete_memory():
+    # Generate independent test identifiers
+    task_id = str(uuid4())
+    company = str(uuid4())
+
+    with Session(engine) as session:
+
+        # Create a temporary research memory
+        item = ResearchMemory(
+            company=company,
+            content="Cash flow declined.",
+            source_task_id=task_id,
+            report_version=1,
+            source_cutoff_date=date(2024, 1, 1),
+            confirmed_at=datetime(
+                2024, 1, 2,
+                tzinfo=timezone.utc,
+            ),
+            evidence_ids=[str(uuid4())],
+            is_synthetic=False,
+        )
+
+        session.add(item)
+        session.flush()
+
+        # Prepare deletion arguments
+        args = dict(
+            task_id=task_id,
+            memory_id=item.id,
+            confirmed=True,
+        )
+
+        # Define a reusable retrieval function
+        def search():
+            return search_memories(
+                session,
+                company=company,
+                query="cash",
+                cutoff_date=date(2024, 12, 31),
+            )
+
+        # Reject deletion without confirmation
+        with pytest.raises(
+            ValueError,
+            match="confirmation",
+        ):
+            delete_memory(
+                session,
+                **(args | {"confirmed": False}),
+            )
+
+        # Reject deletion using another task ID
+        assert not delete_memory(
+            session,
+            **(args | {"task_id": str(uuid4())}),
+        )
+
+        # Verify memory is initially retrievable
+        assert len(search()) == 1
+
+        # Delete the memory
+        assert delete_memory(session, **args)
+
+        # Reload the database record
+        session.refresh(item)
+
+        # Verify soft deletion
+        assert item.deleted_at is not None
+
+        # Ensure deleted memories are not retrieved
+        assert search() == []
+
+        # Verify idempotent deletion
+        assert not delete_memory(session, **args)
+
+        # Remove temporary database changes
+        session.rollback()

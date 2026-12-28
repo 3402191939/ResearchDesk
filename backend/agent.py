@@ -460,9 +460,26 @@ def run_agent(
 
         # Return the final answer
         if message.content:
+
+            # Extract the generated report
+            report = message.content
+
+            # Prevent memory-only conclusions
+            if not seen_chunk_ids and any(
+                item["tool_name"] == "search_memories"
+                and item["success"]
+                for item in tool_timings
+            ):
+                report = (
+                    "No original evidence was retrieved "
+                    "for this task. "
+                    "Historical memory alone cannot "
+                    "support a conclusion."
+                )
+
             # Validate citations in the generated report
             validation = validate_citations(
-                report=message.content,
+                report=report,
                 seen_chunk_ids=seen_chunk_ids,
             )
 
@@ -557,7 +574,7 @@ def run_agent(
             print("=" * 50)
             # Return structured research results
             return {
-                "report": message.content,
+                "report": report,
 
                 # Retrieved evidence
                 "evidence_ids": sorted(seen_chunk_ids),

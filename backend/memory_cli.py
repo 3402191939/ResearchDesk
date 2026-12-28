@@ -111,7 +111,29 @@ def main():
             print("Saved memory:", memory_id)
 
             return
-        
+        # Delete a confirmed research memory
+        if args.action == "delete":
+            with session.begin():
+                deleted = delete_memory(
+                    session,
+                    task_id=task_id,
+                    memory_id=str(args.memory_id),
+                    confirmed=args.confirm,
+                )
+
+            # Display deletion results
+            if deleted:
+                print(
+                    "Memory deleted:",
+                    args.memory_id,
+                )
+            else:
+                print(
+                    "No active memory matched "
+                    "this task and memory ID."
+                )
+
+            return
         # Retrieve active research memories
         query = (
             select(ResearchMemory)
