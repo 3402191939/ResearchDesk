@@ -11,6 +11,10 @@ from backend.workflow import graph, checkpoint_graph
 from backend.review import ReviewResult
 from backend.review_history import get_review_history
 from backend.exceptions import LLMError, DatabaseError
+from backend.workflow import (
+    build_short_term_memory,
+    build_research_question,
+)
 
 @pytest.fixture
 def initial_state():
@@ -825,3 +829,121 @@ def test_review_history(
 
     # Validate revised report content
     assert history[2]["report"] == revised
+
+def test_first_round_memory(initial_state):
+    # Ensure new tasks have no short-term memory
+    assert build_short_term_memory(initial_state) == {}
+
+    # Ensure the original question remains unchanged
+    assert (
+        build_research_question(initial_state)
+        == initial_state["question"]
+    )
+
+@pytest.mark.parametrize(
+    "size",
+    [799, 800, 801],
+)
+def test_memory_excerpt(initial_state, size):
+    # Simulate two completed research rounds
+    state = {
+        **initial_state,
+        "research_round": 2,
+        "round_history": [
+            {
+                "round": 1,
+                "analysis": "Old",
+                "evidence_ids": ["A", "B"],
+            },
+            {
+                "round": 2,
+                "analysis": "X" * size,
+                "evidence_ids": ["B", "C"],
+            },
+        ],
+        "review_feedback": "Check debt.",
+        "review_issues": ["Missing balance."],
+        "search_queries": ["Short-term debt"],
+    }
+
+    # Extract short-term memory
+    memory = build_short_term_memory(state)
+
+    # Verify the latest research round
+    assert memory["last_round"] == 2
+
+    # Verify the excerpt length
+    assert (
+        memory["analysis_excerpt"]
+        == "X" * min(size, 800)
+    )
+
+    # Verify the truncation flag
+    assert (
+        memory["excerpt_truncated"]
+        == (size > 800)
+    )
+
+    # Verify evidence deduplication
+    assert memory["unique_evidence_count"] == 3
+
+def test_memory_isolation(
+    initial_state,
+    workflow_mocks,
+):
+    analysis, _, review = workflow_mocks
+
+    # Create a shared workflow
+    app = build_graph(
+        InMemorySaver(),
+        pause_before_report=True,
+    )
+
+    # Execute two independent research tasks
+    for task_id in ("task-A", "task-B"):
+        review.return_value = (
+            ReviewResult(
+                review_feedback=f"Check {task_id}",
+                issues=["Missing balance."],
+                needs_more_research=True,
+                search_queries=["Short-term debt"],
+            ),
+            100,
+        )
+
+        # Execute the workflow
+        app.invoke(
+            {
+                **initial_state,
+                "task_id": task_id,
+            },
+            config={
+                "configurable": {
+                    "thread_id": task_id,
+                }
+            },
+        )
+
+    # Collect all research questions
+    questions = [
+        call.kwargs["question"]
+        for call in analysis.call_args_list
+    ]
+
+    # Extract questions from both tasks
+    first_a, followup_a, first_b, followup_b = questions
+
+    # Verify original research questions
+    assert first_a == first_b == initial_state["question"]
+
+    # Verify task-specific memory
+    assert "Check task-A" in followup_a
+    assert "task-A" not in followup_b
+    assert "Check task-B" in followup_b
+
+    # Verify review feedback injection
+    assert "Missing balance." in followup_b
+    assert "Short-term debt" in followup_b
+
+    # Verify previous analysis injection
+    assert analysis.return_value["report"] in followup_b

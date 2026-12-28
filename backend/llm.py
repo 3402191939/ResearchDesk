@@ -22,6 +22,7 @@ from backend.tools import (
     SEARCH_EVIDENCE_TOOL,
     LIST_SKILLS_TOOL,
     LOAD_SKILL_TOOL,
+    SEARCH_MEMORIES_TOOL,
     execute_tool,
 )
 
@@ -165,6 +166,7 @@ def chat_with_tools(
         SEARCH_EVIDENCE_TOOL,
         LIST_SKILLS_TOOL,
         LOAD_SKILL_TOOL,
+        SEARCH_MEMORIES_TOOL,
     ]
 
     # Send request through the unified model interface
@@ -245,12 +247,26 @@ if __name__ == "__main__":
                 print("Arguments:", arguments)
                 print("Results count:", len(results))
 
-                # Print retrieved evidence
-                for item in results:
-                    print("Title:", item["title"])
-                    print("Score:", item["score"])
-                    print("Text:", item["text"][:200])
-                    print("-" * 50)
+                # Print tool-specific results
+                if tool_name == "search_evidence":
+                    for item in results:
+                        print("Title:", item["title"])
+                        print("Score:", item["score"])
+                        print("Text:", item["text"][:200])
+                        print("-" * 50)
+
+                elif tool_name == "search_memories":
+                    for item in results:
+                        print("Score:", item["score"])
+                        print("Content:", item["content"][:200])
+                        print("-" * 50)
+
+                elif tool_name == "list_skills":
+                    for item in results:
+                        print("Skill:", item["name"])
+
+                elif tool_name == "load_skill":
+                    print("Loaded skill:", results["name"])
 
     else:
         print("Model answer:", message.content)
